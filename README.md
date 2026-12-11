@@ -35,6 +35,7 @@
 16. `open-in-view: false` 关闭会话视图反模式
 17. **JdbcTemplate 对照实现**：同功能手写 SQL 版，覆盖主键回填、RowMapper、批量插入/更新、方言分页
 18. **JPA vs JdbcTemplate 对比接口**：`/api/compare/*` 直观展示结果一致性与行为差异
+19. **注解全解手册**：博客第九章系统讲解工程用到的全部 38 个注解（作用/属性/用法/坑），含派生查询关键字表、事务传播行为表、跨库避坑守则
 
 ## 三种数据库 profile
 
@@ -79,7 +80,7 @@ mvn test -Dtest=MySqlIntegrationTest
 - 三库各 10/10 测试通过，全量 30/30 通过。
 - 真实 HTTP 请求验证：派生查询、JPQL、原生 SQL、接口投影、Specification、分页、分组统计均返回正确结果。
 - JPA 与 JdbcTemplate 对比接口实测：`/api/compare/stats`、`/api/compare/projection`、`/api/compare/page` 结果一致；JdbcTemplate 写入的行审计字段为 null，直观体现框架能力边界。
-- 跨库踩坑与 JdbcTemplate 选型对比见 `docs/spring-data-jpa-in-action.md` 第八章。
+- 跨库踩坑与 JdbcTemplate 选型对比见 `docs/spring-data-jpa-in-action.md` 第八章；全部 38 个注解的系统说明见第九章。
 
 ## 核心代码
 

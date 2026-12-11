@@ -1,6 +1,8 @@
 # Spring Data JPA 深度实战：从 Repository 抽象到三数据库验证
 
 > 本文所有代码与验证结果均来自本地真实环境：JDK 1.8.0_131 + Spring Boot 2.7.18 + Spring Data JPA 2.7.x + Hibernate 5.6.x，在 **MySQL 8.0.35 / H2 / Apache Derby** 三种数据库上跑通 30 个集成测试（含 JPA 与 JdbcTemplate 对比验证）。配套工程：`java-demo-spring-data-jpa`。
+>
+> 全文十一章：从实体映射、四种查询、进阶能力到原理剖析与三库验证，另有 JdbcTemplate 深度对比（第八章）和覆盖全部 38 个注解的注解全解手册（第九章）。
 
 ---
 
@@ -647,7 +649,484 @@ BUILD SUCCESS
 
 ---
 
-## 九、最佳实践与踩坑清单
+## 九、注解全解：从实体映射到 Web 层
+
+前面各章是"按场景"讲的，注解散落在代码示例里。这一章换个视角——**按注解**系统性地把工程用到的 38 个注解一次性讲清楚，作为可随时查阅的手册。每个注解给出：**作用 / 关键属性 / 本工程用法 / 坑**。
+
+先给一张全景图，看清注解的层次归属：
+
+| 层次 | 注解 | 来源包 |
+| --- | --- | --- |
+| 实体映射 | `@Entity` `@Table` `@Id` `@GeneratedValue` `@Column` `@Enumerated` `@Version` | `javax.persistence` |
+| 关联关系 | `@OneToMany` `@ManyToOne` `@JoinColumn` | `javax.persistence` |
+| 审计/监听 | `@EntityListeners` `@CreatedDate` `@LastModifiedDate` `@EnableJpaAuditing` | `springframework.data` |
+| 仓储/查询 | `@Repository` `@Query` `@Param` `@Modifying` | `springframework.data` |
+| 事务/上下文 | `@Transactional` `@PersistenceContext` | `springframework` / `javax.persistence` |
+| 容器/注入 | `@SpringBootApplication` `@Configuration` `@Bean` `@Service` `@Autowired` | `springframework` |
+| Web MVC | `@RestController` `@RequestMapping` `@GetMapping` `@PostMapping` `@DeleteMapping` `@RequestParam` `@PathVariable` | `springframework.web` |
+| JSON | `@JsonIgnore` | `jackson.annotation` |
+| 测试 | `@SpringBootTest` `@ActiveProfiles` `@LocalServerPort` `@BeforeEach` `@Test` | `springframework` / `junit` |
+
+### 9.1 JPA 核心映射注解
+
+#### `@Entity` — 声明持久化实体
+
+```java
+@Entity
+@Table(name = "t_user")
+public class User { ... }
+```
+
+**作用**：告诉 JPA 这是一个实体类，需要与数据库表建立映射。Hibernate 扫描到它后，纳入持久化单元管理。
+
+**属性**：`name` — 实体名（JPQL 中使用的名字），默认类名。JPQL 里 `from User` 用的就是实体名，不是表名。
+
+**坑**：实体必须有无参构造器（可以是 `protected`），否则 Hibernate 无法反射实例化；类不能是 `final`。
+
+#### `@Table` — 指定表名
+
+```java
+@Table(name = "t_user")
+```
+
+**作用**：指定实体对应的表名。不写时默认用类名（按命名策略转下划线）。
+
+**关键属性**：`name`（表名）、`uniqueConstraints`（联合唯一约束）、`indexes`（索引，Hibernate 5.6+）、`schema`（模式）。
+
+**坑**：本工程所有表都加 `t_` 前缀，`USER`/`ORDER` 是 H2、Derby、MySQL 的保留字——这是三库验证踩出来的第一个坑。跨库项目务必避开保留字。
+
+#### `@Id` — 声明主键
+
+```java
+@Id
+@GeneratedValue(strategy = GenerationType.IDENTITY)
+private Long id;
+```
+
+**作用**：标记实体主键字段。每个实体必须有且仅有一个 `@Id`（复合主键用 `@EmbeddedId` 或 `@IdClass`）。
+
+#### `@GeneratedValue` + `GenerationType` — 主键生成策略
+
+```java
+@GeneratedValue(strategy = GenerationType.IDENTITY)
+```
+
+**作用**：声明主键如何生成。
+
+| 策略 | 行为 | 三库兼容性 |
+| --- | --- | --- |
+| `IDENTITY` | 数据库自增列，插入后立即回写主键 | ✅ 三库都支持，本工程选用 |
+| `SEQUENCE` | 数据库序列 | MySQL 8 支持，需显式建序列 |
+| `AUTO` | Provider 自选，Hibernate 默认生成 `hibernate_sequence` 表 | ✅ 但多一张表 |
+| `TABLE` | 用一张表模拟序列 | ✅ 通用但性能差 |
+
+**坑**：`GenerationType.IDENTITY` 会导致 Hibernate **无法批量插入**（因为每条都要立即拿主键），大批量写入时考虑 `SEQUENCE` + 预先分配。
+
+#### `@Column` — 列映射
+
+```java
+@Column(nullable = false, unique = true, length = 50)
+private String username;
+
+@Column(name = "created_at", updatable = false)
+private LocalDateTime createdAt;
+```
+
+**作用**：把字段映射到列，控制 DDL 生成细节。
+
+**关键属性**：
+- `name` — 列名，默认按命名策略转下划线（`createdAt` → `created_at`）
+- `nullable` / `unique` / `length` — 约束与长度
+- `updatable = false` — **不参与 UPDATE**，审计创建时间的经典用法
+- `insertable = false` — 不参与 INSERT
+- `columnDefinition` — 直接写数据库列类型（跨库慎用）
+
+**坑**：`updatable=false` 只影响 JPA 生成的 UPDATE 语句，用原生 SQL 或 `@Modifying` 仍能改——它不是数据库级保护。
+
+#### `@Enumerated` + `EnumType` — 枚举映射
+
+```java
+@Enumerated(EnumType.STRING)
+@Column(length = 20)
+private Status status;
+```
+
+**作用**：声明枚举字段如何存储。
+
+| 策略 | 存什么 | 风险 |
+| --- | --- | --- |
+| `STRING` | 枚举名 `"ACTIVE"` | 可读性好，改枚举名要迁移数据 |
+| `ORDINAL` | 序号 `0,1,2` | **枚举顺序一变，历史数据全错** |
+
+**坑**：默认就是 `ORDINAL`！不显式写 `STRING` 是埋雷——哪天在枚举中间插一个值，线上数据就错位了。本工程显式指定 `STRING`。
+
+#### `@Version` — 乐观锁版本号
+
+```java
+@Version
+private Long version;
+```
+
+**作用**：开启乐观锁。Hibernate 在 UPDATE 时自动加 `WHERE version = ?` 并 `version = version + 1`，版本不匹配抛 `ObjectOptimisticLockingFailureException`。
+
+**坑**：
+- 一个实体只能有一个 `@Version`
+- 版本字段由 Hibernate 维护，**业务代码不要手动赋值**
+- 适合低冲突场景；高冲突要配重试或用悲观锁 `PESSIMISTIC_WRITE`
+- 本工程测试里先 `entityManager.clear()` 脱离上下文再更新，才能触发版本冲突
+
+### 9.2 关联关系注解
+
+#### `@OneToMany` — 一对多
+
+```java
+@JsonIgnore
+@OneToMany(mappedBy = "user", cascade = CascadeType.ALL,
+           orphanRemoval = true, fetch = FetchType.LAZY)
+private List<Order> orders = new ArrayList<>();
+```
+
+**作用**：声明"一个 User 对应多个 Order"。
+
+**关键属性**：
+- `mappedBy = "user"` — **关系由对方（Order.user）维护**，本方不产生外键列。这是双向关联的标准写法，避免生成中间表。
+- `cascade` — 级联操作，见下表
+- `orphanRemoval = true` — 从集合移除元素时，级联删除对应行（比 `cascade=REMOVE` 更强）
+- `fetch` — `LAZY`（默认，推荐）延迟加载 / `EAGER` 立即加载
+
+#### `@ManyToOne` — 多对一
+
+```java
+@ManyToOne(fetch = FetchType.LAZY)
+@JoinColumn(name = "user_id")
+private User user;
+```
+
+**作用**：声明"多个 Order 属于一个 User"。**多对一是关系拥有方**（外键在这边），这与 `@OneToMany(mappedBy=...)` 正好对应。
+
+**坑**：`@ManyToOne` 默认 `EAGER`！忘记改成 `LAZY` 会导致查询订单时自动加载用户，配合 `@OneToMany` 双向引用极易触发 N+1 或递归。本工程显式设 `LAZY`。
+
+#### `@JoinColumn` — 外键列
+
+```java
+@JoinColumn(name = "user_id")
+```
+
+**作用**：指定外键列名。不写时默认 `属性名_主键名`（`user` → `user_id`）。
+
+#### CascadeType 与 FetchType
+
+`cascade` 和 `fetch` 是属性参数，但值得单独讲清：
+
+| `CascadeType` | 含义 |
+| --- | --- |
+| `ALL` | 所有操作都级联 |
+| `PERSIST` | 保存父实体时保存子实体 |
+| `MERGE` | 合并时级联 |
+| `REMOVE` | 删除父实体时删除子实体 |
+| `REFRESH` / `DETACH` | 刷新 / 脱离时级联 |
+
+| `FetchType` | 含义 | 建议 |
+| --- | --- | --- |
+| `LAZY` | 用到时才查 | 集合默认，**关联对象也显式设** |
+| `EAGER` | 立即查出 | 慎用，容易 N+1 |
+
+**坑**：级联 + 双向关系 + `@JsonIgnore` 三者要配套。本工程 `User.addOrder()` 同时设置 `order.user`，就是为了维护关系拥有方——只 `orders.add(order)` 会导致外键为 `NULL`。
+
+#### 扩展：工程未用但常见的关联注解
+
+| 注解 | 用途 | 典型写法 |
+| --- | --- | --- |
+| `@OneToOne` | 一对一 | `@OneToOne(mappedBy = "user")` |
+| `@ManyToMany` | 多对多 | 配 `@JoinTable(name = "t_user_role")` |
+| `@JoinTable` | 显式中间表 | `@JoinTable(name="t_ur", joinColumns=..., inverseJoinColumns=...)` |
+| `@Transient` | 不映射数据库的字段 | 加在计算属性上 |
+| `@MappedSuperclass` | 抽取公共字段父类 | `id`/`createdAt` 放父类 |
+| `@Embeddable` / `@Embedded` | 值对象嵌入 | 地址拆成多列 |
+
+### 9.3 审计与监听注解
+
+#### `@EntityListeners` + `AuditingEntityListener`
+
+```java
+@EntityListeners(AuditingEntityListener.class)
+public class User { ... }
+```
+
+**作用**：给实体挂上审计监听器，在持久化事件（保存/更新）触发时，由 Spring Data 自动填充审计字段。
+
+**坑**：**只加这个注解不够**，还必须配 `@EnableJpaAuditing`（见下），否则审计字段仍是 `null`。
+
+#### `@CreatedDate` / `@LastModifiedDate`
+
+```java
+@CreatedDate
+@Column(name = "created_at", updatable = false)
+private LocalDateTime createdAt;
+
+@LastModifiedDate
+@Column(name = "updated_at")
+private LocalDateTime updatedAt;
+```
+
+**作用**：自动填充创建时间 / 最后修改时间。支持 `LocalDateTime`、`Date`、`Instant`、长整型时间戳等类型。
+
+**配套的另外两个**（本工程未用）：`@CreatedBy` / `@LastModifiedBy` — 自动填充操作人，配合 `AuditorAware<T>` 从安全上下文取当前用户。本工程的 `AuditorAware` Bean 固定返回 `"system"`，可以改成从 `SecurityContextHolder` 取真实用户。
+
+#### `@EnableJpaAuditing`
+
+```java
+@Configuration
+@EnableJpaAuditing
+public class JpaAuditingConfig { ... }
+```
+
+**作用**：全局开启 JPA 审计能力。审计三件套——`@EnableJpaAuditing` + `@EntityListeners` + `@CreatedDate/@LastModifiedDate`——缺一不可。
+
+**坑**：`@EnableJpaAuditing` 的多审计器场景要设 `auditorAwareRef`；`modifyOnCreation = true` 可让创建时 `@LastModifiedDate` 也填充。
+
+### 9.4 仓储与查询注解
+
+#### `@Repository`
+
+```java
+@Repository
+public interface UserRepository extends JpaRepository<User, Long>,
+                                         JpaSpecificationExecutor<User> { }
+```
+
+**作用**：标记仓储组件，纳入 Spring Bean 管理，并启用**异常翻译**（把 `PersistenceException` 转成 Spring 的 `DataAccessException` 体系）。
+
+**说明**：继承 `JpaRepository` 后，Spring Data 会注册代理实现，严格说 `@Repository` 可省（接口会被自动扫描），但显式标注更清晰，也让异常翻译生效。
+
+#### `@Query` — 自定义查询
+
+```java
+// JPQL（面向对象）
+@Query("select u from User u where u.age >= :age order by u.createdAt desc")
+List<User> findByAgeGreaterThanEqual(@Param("age") int age);
+
+// 原生 SQL
+@Query(value = "select * from t_user where username like :keyword", nativeQuery = true)
+List<User> searchByUsernameNative(@Param("keyword") String keyword);
+
+// 投影查询
+@Query("select u.username as username, u.age as age from User u where u.status = :status")
+List<UserSummary> findSummariesByStatus(@Param("status") Status status);
+```
+
+**作用**：用 JPQL 或原生 SQL 替代方法名派生查询。
+
+**关键属性**：
+- `value` — 查询语句
+- `nativeQuery = true` — 用原生 SQL（默认 false = JPQL）
+- `countQuery` — 分页时指定总数查询
+- `lockMode` — 锁模式
+
+**坑（本工程真实踩到）**：原生 SQL 里别写 `like %:keyword%`。Spring Data 会把它展开成 `concat('%', :keyword, '%')`，而 Derby 不支持三参数 `concat`。正确做法是调用方传 `"%xxx%"`，SQL 只写 `like :keyword`。
+
+#### `@Param` — 命名参数绑定
+
+```java
+List<User> findByAgeGreaterThanEqual(@Param("age") int age);
+```
+
+**作用**：把方法参数绑定到 `@Query` 里的 `:age` 占位符。
+
+**坑**：Java 8 加 `-parameters` 编译参数后可省略（按参数名匹配），但**显式写 `@Param` 最稳妥**——尤其有多个参数或编译参数丢失时。
+
+#### `@Modifying` — 修改型查询
+
+```java
+@Modifying(clearAutomatically = true, flushAutomatically = true)
+@Query("update User u set u.status = :status where u.age < :age")
+int updateStatusByAge(@Param("status") Status status, @Param("age") int age);
+```
+
+**作用**：标记 `@Query` 是 UPDATE/DELETE，返回值是受影响行数（不是查询结果）。
+
+**关键属性**：
+- `clearAutomatically = true` — 执行后清空持久化上下文，避免读到脏数据
+- `flushAutomatically = true` — 执行前先 flush，保证未落库的改动先写入
+
+**坑（高频）**：`@Modifying` 查询**必须在事务中执行**，否则抛 `InvalidDataAccessApiUsageException`。本工程封装在 `UserService.batchUpdateStatusByAge()`（带 `@Transactional`）里再调用——这是正确姿势。
+
+#### 派生查询关键字（无需注解）
+
+方法名本身就是查询声明，`PartTree` 会解析：
+
+| 关键字 | 示例 | 含义 |
+| --- | --- | --- |
+| `findBy` | `findByUsername` | 等于查询 |
+| `Between` | `findByAgeBetween` | BETWEEN |
+| `GreaterThan` / `LessThan` | `findByAgeGreaterThan` | 大于 / 小于 |
+| `OrderBy...Desc` | `findByStatusOrderByCreatedAtDesc` | 排序 |
+| `CountBy` | `countByStatus` | 计数 |
+| `ExistsBy` | `existsByUsername` | 是否存在 |
+| `DeleteBy` | `deleteByUsername` | 删除 |
+| 嵌套属性 | `findByUserUsername` | `order.user.username` |
+
+### 9.5 事务与持久化上下文注解
+
+#### `@Transactional` — 声明式事务
+
+```java
+@Service
+@Transactional(readOnly = true)          // 类级默认只读
+public class UserService {
+
+    @Transactional                        // 方法级覆盖：读写事务
+    public User createUser(...) { ... }
+
+    @Transactional
+    public void createThenFail(...) {
+        createUser(...);
+        throw new IllegalStateException("intentional rollback for demo");
+    }
+}
+```
+
+**作用**：声明方法/类运行在事务中。Spring AOP 在方法入口开启事务、正常返回提交、抛运行时异常回滚。
+
+**关键属性**：
+- `readOnly = true` — 只读事务，Hibernate 会关闭脏检查、部分数据库走只读优化
+- `propagation` — 传播行为（默认 `REQUIRED`）
+- `isolation` — 隔离级别
+- `rollbackFor` — 指定哪些异常回滚（默认只回滚 `RuntimeException` 和 `Error`）
+
+| `propagation` | 含义 |
+| --- | --- |
+| `REQUIRED`（默认） | 有事务就加入，没有就新建 |
+| `REQUIRES_NEW` | 总是新建事务，挂起当前事务 |
+| `SUPPORTS` | 有事务就加入，没有就非事务执行 |
+| `NOT_SUPPORTED` | 总是非事务执行，挂起当前事务 |
+| `MANDATORY` | 必须有事务，否则抛异常 |
+
+**坑（三个经典陷阱）**：
+1. **自调用失效**：同一类内部方法 A 调用 B，`@Transactional` 不生效（没走代理）。本工程 `createThenFail()` 调用 `createUser()` 时，外层方法的 `@Transactional` 已开启事务，所以回滚仍然有效——但若只有内层有注解就会失效。
+2. **吞异常不回滚**：`catch` 掉异常不抛出，事务会照常提交。要回滚需手动 `setRollbackOnly()` 或重新抛出。
+3. **检查异常默认不回滚**：`IOException` 这类受检异常要写 `rollbackFor = Exception.class`。
+
+#### `@PersistenceContext` — 注入 EntityManager
+
+```java
+@PersistenceContext
+private EntityManager entityManager;
+```
+
+**作用**：由容器注入一个"事务感知"的 `EntityManager` 代理。它会在当前事务中自动关联正确的持久化上下文，线程安全。
+
+**vs `@Autowired EntityManager`**：后者注入的是普通实例，可能存在线程安全和上下文切换问题。`@PersistenceContext` 是 JPA 标准，更推荐。
+
+**本工程用法**：`detachAll()` 里 `entityManager.clear()` 清空持久化上下文，模拟并发场景触发乐观锁冲突。
+
+### 9.6 Spring 容器与 Web MVC 注解
+
+#### 容器与注入四件套
+
+| 注解 | 作用 | 本工程用法 |
+| --- | --- | --- |
+| `@SpringBootApplication` | 组合注解 = `@Configuration` + `@EnableAutoConfiguration` + `@ComponentScan` | 启动类 `SpringDataJpaApplication` |
+| `@Configuration` | 声明配置类，内部可定义 `@Bean` | `JpaAuditingConfig` |
+| `@Bean` | 声明一个由 Spring 容器管理的方法返回值 | `auditorAware()` |
+| `@Service` | 标记服务层组件 | `UserService` |
+| `@Autowired` | 按类型自动注入依赖 | 测试类中注入 Repository / Service |
+
+**`@SpringBootApplication` 坑**：默认扫描**启动类所在包及其子包**。本工程所有类都在 `com.example.jpademo` 下，所以能被扫到；实体若放到别的包，要用 `@EntityScan` 额外指定。
+
+#### Web MVC 注解
+
+```java
+@RestController
+@RequestMapping("/api/users")
+public class UserController {
+
+    @GetMapping("/{id}")
+    public User get(@PathVariable Long id) { ... }
+
+    @GetMapping("/page")
+    public Page<User> page(@RequestParam(defaultValue = "0") int page,
+                           @RequestParam(required = false) Status status) { ... }
+
+    @PostMapping
+    public User create(@RequestParam String username, ...) { ... }
+
+    @DeleteMapping("/{id}")
+    public void delete(@PathVariable Long id) { ... }
+}
+```
+
+| 注解 | 作用 |
+| --- | --- |
+| `@RestController` | `@Controller` + `@ResponseBody`，返回值直接序列化为 JSON |
+| `@RequestMapping` | 类/方法级 URL 映射前缀 |
+| `@GetMapping` / `@PostMapping` / `@DeleteMapping` | GET/POST/DELETE 请求的快捷映射（= `@RequestMapping(method=...)`） |
+| `@RequestParam` | 绑定查询参数；`defaultValue` 给默认值，`required=false` 允许缺省 |
+| `@PathVariable` | 绑定 URL 路径中的占位变量（如 `/{id}`） |
+
+**坑**：`@RequestParam(required=false)` 配 `int` 等基本类型时，缺失参数可能得到 `0` 而非 `null`——需要区分"没传"和"传了 0"时用包装类型 `Integer`。
+
+### 9.7 JSON 与测试注解
+
+#### `@JsonIgnore` — 阻断序列化递归
+
+```java
+@JsonIgnore
+@OneToMany(mappedBy = "user", ...)
+private List<Order> orders;
+```
+
+**作用**：Jackson 序列化时忽略该字段。
+
+**坑**：User → orders → order.user → User 会无限递归，导致 `StackOverflowError`。`@JsonIgnore` 是最简单的解法；更精细的方案是 `@JsonManagedReference` / `@JsonBackReference` 成对使用，或 `@JsonIdentityInfo`。
+
+#### 测试五注解
+
+```java
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+public abstract class AbstractJpaIntegrationTest {
+
+    @Autowired
+    protected UserRepository userRepository;
+
+    @LocalServerPort
+    protected int port;
+
+    @BeforeEach
+    void setUp() { ... }
+
+    @Test
+    void testCrud() { ... }
+}
+
+// 子类
+@ActiveProfiles("mysql")   // / h2 / derby
+class MySqlIntegrationTest extends AbstractJpaIntegrationTest { }
+```
+
+| 注解 | 作用 |
+| --- | --- |
+| `@SpringBootTest` | 启动完整 Spring 容器；`RANDOM_PORT` 分配随机端口 |
+| `@ActiveProfiles` | 指定激活的 profile，三库测试的关键——同一套测试基类跑三个数据库 |
+| `@LocalServerPort` | 注入实际分配的随机端口 |
+| `@BeforeEach` | JUnit 5 每个测试前执行（对应 JUnit 4 的 `@Before`） |
+| `@Test` | 标记测试方法（JUnit 5，无需 `public`） |
+
+**本工程设计精髓**：抽象基类写 10 个 `@Test`，三个子类只加一行 `@ActiveProfiles`，`mvn test` 一次跑完 30 例——注解是把"一套测试跑多库"变成可能的关键。
+
+### 9.8 注解使用守则
+
+把上面的坑浓缩成五条：
+
+1. **枚举必写 `@Enumerated(EnumType.STRING)`**——默认 ORDINAL 是定时炸弹。
+2. **`@Modifying` 必包 `@Transactional`**，并配 `clearAutomatically=true` 避免脏读。
+3. **`@ManyToOne` 显式 `LAZY`**——默认 EAGER 是 N+1 的温床。
+4. **双向关系维护拥有方 + `@JsonIgnore` 防递归**——`mappedBy` 那方不产生外键。
+5. **审计三件套缺一不可**：`@EnableJpaAuditing` + `@EntityListeners` + `@CreatedDate/@LastModifiedDate`。
+
+---
+
+## 十、最佳实践与踩坑清单
 
 1. **主键策略**：跨库优先 `IDENTITY`；`AUTO` 会额外建序列表。
 2. **表名避开保留字**：`user`、`order`、`value` 在多种数据库中是保留字，统一加前缀（如 `t_user`）。
@@ -662,7 +1141,7 @@ BUILD SUCCESS
 
 ---
 
-## 十、总结
+## 十一、总结
 
 Spring Data JPA 的价值不只是"少写 DAO"，而是把**数据访问的通用模式抽象成声明式接口**：
 
