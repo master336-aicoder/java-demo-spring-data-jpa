@@ -43,3 +43,10 @@ echo
 echo "===== 8. 分组统计 ====="
 curl -s "$BASE/stats"
 echo
+
+echo
+echo "===== 9. JPA vs JdbcTemplate 对比 ====="
+CMP="${BASE%/users}/compare"
+echo "-- 分组统计 --"; curl -s "$CMP/stats"; echo
+echo "-- 接口投影 --"; curl -s "$CMP/projection?status=ACTIVE"; echo
+echo "-- 分页（方言差异） --"; curl -s "$CMP/page?offset=0&size=2"; echo

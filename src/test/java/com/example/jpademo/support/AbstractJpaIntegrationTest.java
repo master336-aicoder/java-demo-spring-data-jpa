@@ -4,6 +4,7 @@ import com.example.jpademo.entity.Order;
 import com.example.jpademo.entity.Status;
 import com.example.jpademo.entity.User;
 import com.example.jpademo.repository.OrderRepository;
+import com.example.jpademo.repository.UserJdbcRepository;
 import com.example.jpademo.repository.UserRepository;
 import com.example.jpademo.service.UserService;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,6 +18,7 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -35,6 +37,9 @@ public abstract class AbstractJpaIntegrationTest {
 
     @Autowired
     protected UserService userService;
+
+    @Autowired
+    protected UserJdbcRepository userJdbcRepository;
 
     @Autowired
     protected TestRestTemplate restTemplate;
@@ -181,6 +186,44 @@ public abstract class AbstractJpaIntegrationTest {
         assertThrows(ObjectOptimisticLockingFailureException.class,
                 () -> userRepository.saveAndFlush(second),
                 "@Version 乐观锁应拒绝过期版本的更新");
+    }
+
+    @Test
+    void testJpaVsJdbcTemplate() {
+        // 同一张表：JPA 写入（审计字段自动填充） vs JdbcTemplate 写入（手动维护）
+        User jpaUser = userService.createUser("jpa_user", 30, Status.ACTIVE);
+        Long jdbcId = userJdbcRepository.insert("jdbc_user", 28, Status.ACTIVE);
+        assertNotNull(jdbcId, "JdbcTemplate 插入应返回生成主键");
+        assertNotNull(jpaUser.getCreatedAt());
+
+        // 等价查询：结果应一致
+        List<User> jpaList = userRepository.findByAgeBetween(20, 40);
+        List<User> jdbcList = userJdbcRepository.findByAgeBetween(20, 40);
+        assertEquals(jpaList.size(), jdbcList.size(), "两种实现查询同一条件结果数应相同");
+        assertEquals(2, jdbcList.size());
+
+        // LIKE 查询
+        assertEquals(1, userJdbcRepository.searchByUsername("%jpa%").size());
+
+        // 分组统计
+        Map<String, Long> stats = userJdbcRepository.countGroupByStatus();
+        assertEquals(2L, stats.get("ACTIVE"));
+
+        // 投影：JPA 接口投影 vs JdbcTemplate Map 投影
+        List<UserRepository.UserSummary> jpaSummary = userRepository.findSummariesByStatus(Status.ACTIVE);
+        List<Map<String, Object>> jdbcSummary = userJdbcRepository.findSummariesByStatus(Status.ACTIVE);
+        assertEquals(jpaSummary.size(), jdbcSummary.size());
+
+        // 分页：JPA Pageable 自动方言翻译 vs JdbcTemplate 手写方言 SQL
+        assertEquals(2, userJdbcRepository.findPage(0, 2).size());
+
+        // JdbcTemplate 强项：批量写入 + 批量更新
+        int[] batch = userJdbcRepository.batchInsert(java.util.Arrays.asList(
+                UserJdbcRepository.user("batch_1", 20, Status.INACTIVE),
+                UserJdbcRepository.user("batch_2", 21, Status.INACTIVE)));
+        assertEquals(2, batch.length);
+        assertEquals(2, userJdbcRepository.updateStatusByAge(Status.INACTIVE, 22));
+        assertEquals(4, userJdbcRepository.count());
     }
 
     @Test

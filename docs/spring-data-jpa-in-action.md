@@ -1,6 +1,6 @@
 # Spring Data JPA 深度实战：从 Repository 抽象到三数据库验证
 
-> 本文所有代码与验证结果均来自本地真实环境：JDK 1.8.0_131 + Spring Boot 2.7.18 + Spring Data JPA 2.7.x + Hibernate 5.6.x，在 **MySQL 8.0.35 / H2 / Apache Derby** 三种数据库上跑通 27 个集成测试。配套工程：`java-demo-spring-data-jpa`。
+> 本文所有代码与验证结果均来自本地真实环境：JDK 1.8.0_131 + Spring Boot 2.7.18 + Spring Data JPA 2.7.x + Hibernate 5.6.x，在 **MySQL 8.0.35 / H2 / Apache Derby** 三种数据库上跑通 30 个集成测试（含 JPA 与 JdbcTemplate 对比验证）。配套工程：`java-demo-spring-data-jpa`。
 
 ---
 
@@ -424,7 +424,230 @@ flowchart TD
 
 ---
 
-## 八、最佳实践与踩坑清单
+## 八、Spring Data JPA vs JdbcTemplate 深度对比
+
+> 前面七章都在讲 JPA。但一个现实问题是：**JPA 并不是所有场景的最优解**。本节用同一张 `t_user` 表、同一批功能，分别用 Spring Data JPA 和 JdbcTemplate 实现，并给出真实运行结果，帮你做出选型判断。
+
+### 8.1 定位差异：ORM 与 SQL 映射器
+
+| 维度 | Spring Data JPA | JdbcTemplate |
+| --- | --- | --- |
+| 抽象层次 | ORM，操作**对象**，自动跟踪状态变更 | 薄封装，操作 **SQL 与 ResultSet** |
+| SQL 由谁写 | 框架生成（派生查询/JPQL），也可手写原生 SQL | 全部手写 |
+| 脏检查 | 有（持久化上下文自动比对并生成 UPDATE） | 无，必须显式 UPDATE |
+| 对象关系映射 | 支持 `@OneToMany`/`@ManyToOne`/级联/懒加载 | 无，需自己 JOIN 并组装对象 |
+| 方言差异 | Hibernate 按 Dialect 自动翻译 | **自己处理**（见 8.4） |
+| 审计/乐观锁 | `@CreatedDate`/`@Version` 开箱即用 | 需自己写列与 SQL |
+| 学习曲线 | 较陡（持久化上下文、一级缓存、脏检查、级联） | 平缓（会 SQL 就会用） |
+| 性能可控性 | 需理解框架行为，否则易出 N+1 | SQL 所见即所得，易精确优化 |
+| 适用规模 | 领域模型复杂、CRUD 为主 | 复杂报表、批量处理、SQL 高度定制 |
+
+一句话概括：**JPA 用"对象模型"换开发效率，JdbcTemplate 用"手写 SQL"换完全控制。**
+
+### 8.2 同一功能，两种实现（核心代码对比）
+
+**场景 A：按年龄区间查询**
+
+```java
+// JPA：一行方法声明，框架解析方法名生成 SQL
+List<User> findByAgeBetween(int minAge, int maxAge);
+
+// JdbcTemplate：手写 SQL + RowMapper
+public List<User> findByAgeBetween(int minAge, int maxAge) {
+    return jdbcTemplate.query(
+        "select * from t_user where age between ? and ? order by id",
+        USER_ROW_MAPPER, minAge, maxAge);
+}
+```
+
+**场景 B：分组统计**
+
+```java
+// JPA：JPQL 聚合，返回 Object[]
+@Query("select u.status, count(u) from User u group by u.status")
+List<Object[]> countGroupByStatus();
+
+// JdbcTemplate：手写 SQL + ResultSet 提取
+public Map<String, Long> countGroupByStatus() {
+    Map<String, Long> result = new LinkedHashMap<>();
+    jdbcTemplate.query("select status, count(*) as cnt from t_user group by status",
+        rs -> result.put(rs.getString("status"), rs.getLong("cnt")));
+    return result;
+}
+```
+
+**场景 C：投影（只取部分字段）**
+
+```java
+// JPA：接口投影，类型安全
+interface UserSummary {
+    String getUsername();
+    Integer getAge();
+}
+@Query("select u.username as username, u.age as age from User u where u.status = :status")
+List<UserSummary> findSummariesByStatus(@Param("status") Status status);
+
+// JdbcTemplate：queryForList 返回 Map，弱类型
+public List<Map<String, Object>> findSummariesByStatus(Status status) {
+    return jdbcTemplate.queryForList(
+        "select username, age from t_user where status = ?",
+        new Object[]{status.name()});
+}
+```
+
+**场景 D：新增一条记录**
+
+```java
+// JPA：save() 一步到位，主键回填、审计字段自动处理
+User saved = userRepository.save(user);
+
+// JdbcTemplate：手写 INSERT + GeneratedKeyHolder 回填主键；
+// created_at/updated_at 审计列必须自己维护
+KeyHolder keyHolder = new GeneratedKeyHolder();
+jdbcTemplate.update(connection -> {
+    PreparedStatement ps = connection.prepareStatement(
+        "insert into t_user (username, age, status, version) values (?,?,?,?)",
+        Statement.RETURN_GENERATED_KEYS);
+    ps.setString(1, user.getUsername());
+    ps.setInt(2, user.getAge());
+    ps.setString(3, user.getStatus().name());
+    ps.setLong(4, 0L);
+    return ps;
+}, keyHolder);
+```
+
+从代码量看，JPA 在简单 CRUD 上有数量级优势；JdbcTemplate 的样板代码集中在 SQL 与 RowMapper 上。
+
+### 8.3 真实运行结果：结果一致，但行为有差异
+
+工程提供了 `/api/compare/*` 接口，同一请求分别走两种实现：
+
+```bash
+$ curl "http://127.0.0.1:8081/api/compare/stats"
+{"jpa":{"ACTIVE":2,"INACTIVE":1},"jdbcTemplate":{"ACTIVE":2,"INACTIVE":1}}
+
+$ curl "http://127.0.0.1:8081/api/compare/projection?status=ACTIVE"
+{"jpa":[{"age":20,"username":"spec_a"},{"age":30,"username":"spec_b"}],
+ "jdbcTemplate":[{"username":"spec_a","age":20},{"username":"spec_b","age":30}]}
+```
+
+**查询结果一致**，但两个细节暴露了本质差异：
+
+```bash
+$ curl "http://127.0.0.1:8081/api/compare/page?offset=0&size=2"
+{"jpa":[{"id":60,...,"createdAt":"2026-12-11T11:47:38.289",
+         "updatedAt":"2026-12-11T11:47:38.289","version":0}],
+ "jdbcTemplate":[{"id":60,...,"createdAt":null,"updatedAt":null,"version":0}]}
+```
+
+**JdbcTemplate 写入的行，`createdAt`/`updatedAt` 是 `null`**——因为审计是 JPA 的 `AuditingEntityListener` 提供的，绕过 JPA 直接写库就享受不到。这不是 bug，而是 Abstract 的边界：**框架能力只在框架路径内生效**。混用时必须自己补审计列。
+
+### 8.4 方言差异：JPA 自动翻译 vs JdbcTemplate 手写
+
+这是最容易被低估的成本。分页这个"简单"功能，在两种实现里完全不是一个量级：
+
+```java
+// JPA：Pageable 由 Hibernate 按方言生成，三库无需改一行代码
+userRepository.findAll(PageRequest.of(0, 2, Sort.by("id"))).getContent();
+
+// JdbcTemplate：必须自己判断数据库产品，写两套 SQL
+public List<User> findPage(int offset, int size) {
+    String product = jdbcTemplate.execute(
+        (ConnectionCallback<String>) con -> con.getMetaData().getDatabaseProductName());
+    if (product.toLowerCase().contains("derby")) {
+        return jdbcTemplate.query(
+            "select * from t_user order by id offset ? rows fetch next ? rows only",
+            USER_ROW_MAPPER, offset, size);   // Derby：OFFSET/FETCH
+    }
+    return jdbcTemplate.query(
+        "select * from t_user order by id limit ? offset ?",
+        USER_ROW_MAPPER, size, offset);       // MySQL/H2：LIMIT/OFFSET
+}
+```
+
+还记得 4.3 节的 `CONCAT` 踩坑吗？那是 JPA 原生 SQL 路径下的方言泄漏；而 JdbcTemplate **每一条 SQL 都暴露在方言面前**。三库验证中，JPA 层只需配置 `database-platform`，JdbcTemplate 层则为分页单独写了分支——这就是抽象的价值与代价。
+
+### 8.5 JdbcTemplate 的真正强项：批量与大结果集
+
+JdbcTemplate 不是"落后的 JPA"，它在以下场景反而更合适：
+
+```java
+// 批量插入：无持久化上下文、无实体状态跟踪，直接走 JDBC batch
+public int[] batchInsert(List<User> users) {
+    return jdbcTemplate.batchUpdate(
+        "insert into t_user (username, age, status, version) values (?,?,?,?)",
+        new BatchPreparedStatementSetter() {
+            public void setValues(PreparedStatement ps, int i) throws SQLException {
+                ps.setString(1, users.get(i).getUsername());
+                // ...
+            }
+            public int getBatchSize() { return users.size(); }
+        });
+}
+```
+
+对比 JPA 批量插入：默认每次 `save()` 都加入持久化上下文，需要分批 `flush()/clear()` 防止内存溢出，还要配置 `hibernate.jdbc.batch_size`。JdbcTemplate 的 `batchUpdate` 开箱即用，内存可控。
+
+**典型适合 JdbcTemplate 的场景**：
+
+1. **批量导入/同步**：几十万行数据，JPA 的实体状态管理是纯开销；
+2. **复杂报表 SQL**：多表 JOIN、窗口函数、数据库特有函数，JPQL 表达不了；
+3. **大结果集流式处理**：配合 `RowCallbackHandler` 逐行处理，不把全部数据加载进内存；
+4. **微服务内的简单 CRUD 且领域模型很薄**：引入 Hibernate 的成本大于收益。
+
+### 8.6 N+1 问题：两种范式的不同解法
+
+```java
+// JPA：懒加载 + 遍历关联对象 → 隐式的 N 次查询
+for (Order order : orderRepository.findAll()) {
+    order.getUser().getUsername();   // 每行触发一次 SELECT（N+1）
+}
+
+// JPA 解法 1：JOIN FETCH，一条 SQL 加载关联
+@Query("select distinct o from Order o join fetch o.user where o.amount > :amount")
+
+// JPA 解法 2：@EntityGraph
+@EntityGraph(attributePaths = "user")
+List<Order> findAll();
+
+// JdbcTemplate：SQL 里显式 JOIN，天然没有"隐式 N+1"，但要自己组装对象
+jdbcTemplate.query("select o.*, u.username from t_order o join t_user u on o.user_id = u.id", ...);
+```
+
+JPA 的 N+1 源于"对象图"的惰性加载模型——这是抽象带来的便利同时埋下的坑。JdbcTemplate 没有这个问题，但代价是关联对象的组装完全手工。
+
+### 8.7 选型决策
+
+```
+是否需要复杂对象关系映射（级联、懒加载、双向关联）？
+├─ 是 → Spring Data JPA
+└─ 否 → 是否以批量写入 / 复杂 SQL / 大结果集为主？
+        ├─ 是 → JdbcTemplate
+        └─ 否 → 团队更熟悉哪个？维护成本优先
+
+现实中的最优解往往是混用：
+- 领域模型 CRUD → JPA Repository
+- 报表 / 批量 / 复杂查询 → JdbcTemplate（或 MyBatis）
+两者共享同一个 DataSource 和事务管理器，事务边界一致。
+```
+
+本工程的 `UserJdbcRepository` 与 `UserRepository` 就共存于同一个 Spring 容器，共享 HikariCP 连接池与 `@Transactional` 事务——**混用没有技术障碍，只有边界划分问题**。建议把 JdbcTemplate 查询集中放在独立的 `*Dao` / `*ReportRepository` 中，避免与 JPA Repository 混在同一接口里造成职责混乱。
+
+### 8.8 对比验证结果
+
+```
+Tests run: 10, Failures: 0, Errors: 0 - DerbyIntegrationTest
+Tests run: 10, Failures: 0, Errors: 0 - H2IntegrationTest
+Tests run: 10, Failures: 0, Errors: 0 - MySqlIntegrationTest
+Tests run: 30, Failures: 0, Errors: 0   （含 testJpaVsJdbcTemplate）
+BUILD SUCCESS
+```
+
+`testJpaVsJdbcTemplate` 在三库上验证了：两种实现的区间查询结果数一致、分组统计一致、投影一致、分页一致，以及 JdbcTemplate 的主键回填、批量插入、批量更新全部可用。
+
+---
+
+## 九、最佳实践与踩坑清单
 
 1. **主键策略**：跨库优先 `IDENTITY`；`AUTO` 会额外建序列表。
 2. **表名避开保留字**：`user`、`order`、`value` 在多种数据库中是保留字，统一加前缀（如 `t_user`）。
@@ -439,7 +662,7 @@ flowchart TD
 
 ---
 
-## 九、总结
+## 十、总结
 
 Spring Data JPA 的价值不只是"少写 DAO"，而是把**数据访问的通用模式抽象成声明式接口**：
 
@@ -450,6 +673,8 @@ Spring Data JPA 的价值不只是"少写 DAO"，而是把**数据访问的通�
 - Repository 工厂 + 动态代理 + Hibernate 方言翻译，屏蔽了底层差异。
 
 但"屏蔽差异"不等于"差异不存在"。本次三库验证中，保留字、`CONCAT` 方言、`@Modifying` 事务、H2 关闭钩子，每一处都是抽象泄漏的真实案例。**一套代码跑多种数据库，是检验 JPA 用法是否规范的最佳试金石。**
+
+与 JdbcTemplate 的对比进一步说明：两者不是替代关系，而是抽象层次与可控性的取舍。JPA 用持久化上下文换来了声明式 CRUD、脏检查、级联与方言屏蔽；JdbcTemplate 用显式 SQL 换来了完全的控制力与批量性能。混用共享同一事务与连接池，按场景划分边界——这比分出高下更有工程价值。
 
 ---
 
@@ -462,7 +687,7 @@ mysql -uroot -proot -e "CREATE DATABASE IF NOT EXISTS spring_data_jpa_demo DEFAU
 cd D:/program/java-demo-spring-data-jpa
 mvn clean package -DskipTests
 
-# 三库全量测试（27 例）
+# 三库全量测试（30 例，含 JPA vs JdbcTemplate 对比）
 mvn test
 
 # 单库启动
@@ -472,4 +697,9 @@ java -jar target/java-demo-spring-data-jpa-1.0.0.jar --spring.profiles.active=de
 
 # HTTP 冒烟
 ./verify.sh
+
+# JPA vs JdbcTemplate 对比
+curl "http://127.0.0.1:8081/api/compare/stats"
+curl "http://127.0.0.1:8081/api/compare/projection?status=ACTIVE"
+curl "http://127.0.0.1:8081/api/compare/page?offset=0&size=2"
 ```

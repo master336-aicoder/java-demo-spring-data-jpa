@@ -1,6 +1,6 @@
 # Java Demo: Spring Data JPA 深度实战
 
-一个覆盖 Spring Data JPA 主流使用方式的可运行示例工程，并在 **MySQL / H2 / Apache Derby** 三种数据库上完成真实验证（27 个集成测试全部通过）。
+一个覆盖 Spring Data JPA 主流使用方式的可运行示例工程，并新增 **JdbcTemplate 对照实现**用于对比选型，在 **MySQL / H2 / Apache Derby** 三种数据库上完成真实验证（30 个集成测试全部通过）。
 
 ## 技术栈
 
@@ -33,6 +33,8 @@
 14. 事务控制与回滚
 15. `@Enumerated(EnumType.STRING)` 枚举映射
 16. `open-in-view: false` 关闭会话视图反模式
+17. **JdbcTemplate 对照实现**：同功能手写 SQL 版，覆盖主键回填、RowMapper、批量插入/更新、方言分页
+18. **JPA vs JdbcTemplate 对比接口**：`/api/compare/*` 直观展示结果一致性与行为差异
 
 ## 三种数据库 profile
 
@@ -60,7 +62,7 @@ java -jar target/java-demo-spring-data-jpa-1.0.0.jar --spring.profiles.active=de
 ## 验证
 
 ```bash
-# 一次性跑三库全部 27 个集成测试
+# 一次性跑三库全部 30 个集成测试
 mvn test
 
 # 单库验证
@@ -74,9 +76,10 @@ mvn test -Dtest=MySqlIntegrationTest
 
 ## 实测结论
 
-- 三库各 9/9 测试通过，全量 27/27 通过。
+- 三库各 10/10 测试通过，全量 30/30 通过。
 - 真实 HTTP 请求验证：派生查询、JPQL、原生 SQL、接口投影、Specification、分页、分组统计均返回正确结果。
-- 跨库踩坑与解决方案见 `docs/spring-data-jpa-in-action.md`。
+- JPA 与 JdbcTemplate 对比接口实测：`/api/compare/stats`、`/api/compare/projection`、`/api/compare/page` 结果一致；JdbcTemplate 写入的行审计字段为 null，直观体现框架能力边界。
+- 跨库踩坑与 JdbcTemplate 选型对比见 `docs/spring-data-jpa-in-action.md` 第八章。
 
 ## 核心代码
 
