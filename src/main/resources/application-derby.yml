@@ -1,0 +1,13 @@
+server:
+  port: 8083
+
+spring:
+  datasource:
+    driver-class-name: org.apache.derby.jdbc.EmbeddedDriver
+    url: jdbc:derby:memory:jpademo;create=true
+    username: app
+    password: app
+  jpa:
+    database-platform: org.hibernate.dialect.DerbyDialect
+    hibernate:
+      ddl-auto: create-drop

@@ -1,0 +1,20 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: java-demo-spring-data-jpa
+  jpa:
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+        jdbc:
+          batch_size: 20
+    hibernate:
+      ddl-auto: update
+
+logging:
+  level:
+    root: INFO
+    org.hibernate.SQL: INFO
